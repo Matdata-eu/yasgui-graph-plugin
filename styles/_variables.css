@@ -10,7 +10,8 @@
 
   /* Graph text and edges - using YASGUI variables with fallbacks */
   --yasgui-graph-text: var(--yasgui-text-primary, #000000);
-  --yasgui-graph-edge: var(--yasgui-border-color, #cccccc);
+  /* Muted text colour, not the border colour: edges need 3:1 contrast to be followed when zoomed out */
+  --yasgui-graph-edge: var(--yasgui-text-muted, #7b8594);
   --yasgui-graph-edge-label: var(--yasgui-text-secondary, #666666);
   --yasgui-graph-edge-label-bg: var(--yasgui-bg-primary, rgba(255, 255, 255, 0.8));
   --yasgui-graph-background: var(--yasgui-bg-primary, #ffffff);
@@ -66,7 +67,7 @@
 
   /* Override with YASGUI dark theme variables */
   --yasgui-graph-text: var(--yasgui-text-primary, #e0e0e0);
-  --yasgui-graph-edge: var(--yasgui-border-color, #666666);
+  --yasgui-graph-edge: var(--yasgui-text-muted, #8a94a1);
   --yasgui-graph-edge-label: var(--yasgui-text-secondary, #cccccc);
   --yasgui-graph-edge-label-bg: var(--yasgui-bg-secondary, rgba(30, 30, 30, 0.8));
   --yasgui-graph-background: var(--yasgui-bg-primary, #1e1e1e);

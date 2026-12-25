@@ -47,7 +47,8 @@ export function getThemeNodeColors(theme: string): ThemeColors {
     blankNode: read('--yasgui-graph-blank-node', dark ? '#888888' : '#c5c5c5ff'),
     typeObject: read('--yasgui-graph-type-object', '#e15b13ff'),
     text: read('--yasgui-graph-text', dark ? '#e0e0e0' : '#000000'),
-    edge: read('--yasgui-graph-edge', dark ? '#666666' : '#cccccc'),
+    // At least 3:1 against the background, so edges and arrowheads stay visible zoomed out
+    edge: read('--yasgui-graph-edge', dark ? '#8a94a1' : '#7b8594'),
     edgeLabel: read('--yasgui-graph-edge-label', dark ? '#cccccc' : '#666666'),
     edgeLabelBackground: read('--yasgui-graph-edge-label-bg', dark ? 'rgba(30, 30, 30, 0.8)' : 'rgba(255, 255, 255, 0.8)'),
     background: read('--yasgui-graph-background', dark ? '#1e1e1e' : '#ffffff'),
