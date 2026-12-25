@@ -34,6 +34,24 @@ export const SCHEMA_ICON = 'https://schema.org/icon';
 export const RDFS_LABEL = 'http://www.w3.org/2000/01/rdf-schema#label';
 export const RDFS_SUBCLASSOF = 'http://www.w3.org/2000/01/rdf-schema#subClassOf';
 
+const XSD = 'http://www.w3.org/2001/XMLSchema#';
+/** Floating point datatypes whose canonical form is scientific notation (5.2E-1) */
+const FLOAT_DATATYPES = new Set([`${XSD}double`, `${XSD}float`]);
+const SCIENTIFIC_NUMBER = /^[+-]?(\d+\.?\d*|\.\d+)[eE][+-]?\d+$/;
+
+/**
+ * Text shown on a literal node. Doubles and floats in scientific notation, the canonical form
+ * many endpoints return (`5.2E-1`), read as plain numbers (`0.52`); the tooltip keeps the
+ * original value.
+ */
+export function formatLiteralLabel(value: string, datatype?: string): string {
+  if (datatype && FLOAT_DATATYPES.has(datatype) && SCIENTIFIC_NUMBER.test(value.trim())) {
+    const n = Number(value);
+    if (Number.isFinite(n)) return String(n);
+  }
+  return value;
+}
+
 /** Predicates whose object nodes and edges are suppressed (they supply visuals instead) */
 const VISUAL_PREDICATES = new Set([SCHEMA_IMAGE, SCHEMA_ICON]);
 
@@ -340,7 +358,7 @@ export function createNodeMap(
       let title: string;
       
       if (isLiteral) {
-        label = truncateLabel(objValue);
+        label = truncateLabel(formatLiteralLabel(objValue, triple.object.datatype));
         fullValue = objValue;
         title = createNodeTooltipHTML(
           'literal',

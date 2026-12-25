@@ -46,12 +46,15 @@ export function extractPrefixes(yasr: Yasr): Map<string, string> {
 export function applyPrefix(uri: string, prefixMap: Map<string, string>): string {
   if (!uri || typeof uri !== 'string') return uri;
   
+  // The longest matching namespace wins, so ex: <http://example.org/> does not hide
+  // onto: <http://example.org/onto#> whatever order they were declared in
+  let best: { namespace: string; prefix: string } | undefined;
   for (const [namespace, prefix] of prefixMap.entries()) {
-    if (uri.startsWith(namespace)) {
-      const localName = uri.substring(namespace.length);
-      return `${prefix}:${localName}`;
+    if (namespace && uri.startsWith(namespace) && (!best || namespace.length > best.namespace.length)) {
+      best = { namespace, prefix };
     }
   }
+  if (best) return `${best.prefix}:${uri.substring(best.namespace.length)}`;
   
   return uri;
 }

@@ -98,3 +98,19 @@ describe('extractPrefixes', () => {
     expect(map.get('http://www.w3.org/1999/02/22-rdf-syntax-ns#')).toBe('rdf');
   });
 });
+
+describe('applyPrefix with overlapping namespaces', () => {
+  it('uses the longest matching namespace whatever the declaration order', () => {
+    const first = new Map([
+      ['http://example.org/', 'ex'],
+      ['http://example.org/onto#', 'onto'],
+    ]);
+    const second = new Map([
+      ['http://example.org/onto#', 'onto'],
+      ['http://example.org/', 'ex'],
+    ]);
+    expect(applyPrefix('http://example.org/onto#hasName', first)).toBe('onto:hasName');
+    expect(applyPrefix('http://example.org/onto#hasName', second)).toBe('onto:hasName');
+    expect(applyPrefix('http://example.org/thing', first)).toBe('ex:thing');
+  });
+});
