@@ -1,5 +1,9 @@
 import GraphPlugin from './GraphPlugin';
 
+export type { GraphPluginConfig } from './config';
+export type { GraphPluginSettings } from './settings';
+export type { Yasr, RDFTriple, RDFObject, ThemeColors } from './types';
+
 // Declare global Window interface extension
 declare global {
   interface Window {
