@@ -1,4 +1,4 @@
-import { createNodeMap, createEdgesArray, triplesToGraph, getNodeVisual, resolveCompactVisual, SCHEMA_IMAGE, SCHEMA_ICON, RDFS_SUBCLASSOF } from '../src/transformers';
+import { createNodeMap, createEdgesArray, triplesToGraph, getNodeVisual, resolveCompactVisual, SCHEMA_IMAGE, SCHEMA_ICON, RDFS_SUBCLASSOF, formatLiteralLabel } from '../src/transformers';
 import type { RDFTriple, ThemeColors } from '../src/types';
 
 const themeColors: ThemeColors = {
@@ -560,5 +560,30 @@ describe('triplesToGraph – schema:image / schema:icon integration', () => {
     const large = triplesToGraph(triples, prefixMap, themeColors, { nodeSize: 'large' });
     const aliceLarge = large.nodes.find((n) => n.uri === 'http://example.org/alice');
     expect(aliceLarge?.font?.size).toBe(28);
+  });
+});
+
+describe('formatLiteralLabel', () => {
+  const XSD = 'http://www.w3.org/2001/XMLSchema#';
+  it('shows doubles and floats in scientific notation as plain numbers', () => {
+    expect(formatLiteralLabel('5.2E-1', `${XSD}double`)).toBe('0.52');
+    expect(formatLiteralLabel('1.38E0', `${XSD}double`)).toBe('1.38');
+    expect(formatLiteralLabel('5.0970903E1', `${XSD}float`)).toBe('50.970903');
+    expect(formatLiteralLabel('-2e3', `${XSD}double`)).toBe('-2000');
+  });
+  it('leaves other values alone', () => {
+    expect(formatLiteralLabel('5.2E-1', `${XSD}string`)).toBe('5.2E-1');
+    expect(formatLiteralLabel('5.2E-1')).toBe('5.2E-1');
+    expect(formatLiteralLabel('INF', `${XSD}double`)).toBe('INF');
+    expect(formatLiteralLabel('0.52', `${XSD}double`)).toBe('0.52');
+  });
+  it('is used for literal node labels; the tooltip keeps the original value', () => {
+    const triples = [
+      { subject: 'http://example.org/s', predicate: 'http://example.org/length', object: { value: '5.2E-1', type: 'literal' as const, datatype: `${XSD}double` } },
+    ];
+    const { nodes } = triplesToGraph(triples, new Map(), themeColors);
+    const literal = nodes.find((n) => n.type === 'literal')!;
+    expect(literal.label).toBe('0.52');
+    expect(literal.title).toContain('5.2E-1');
   });
 });
