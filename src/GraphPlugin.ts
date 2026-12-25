@@ -1,8 +1,8 @@
 import type { Yasr, RDFTriple } from './types';
 import { extractPrefixes } from './prefixUtils';
-import { getDefaultNetworkOptions } from './networkConfig';
+import { getDefaultNetworkOptions, NODE_LABEL_FONT_SIZE } from './networkConfig';
 import { parseConstructResults, parseBackgroundQueryResponse } from './parsers';
-import { triplesToGraph, getLiteralPredicates } from './transformers';
+import { triplesToGraph, getLiteralPredicates, RDF_TYPE } from './transformers';
 import type { GraphBuildOptions } from './transformers';
 import { applyPrefix } from './prefixUtils';
 import { getDefaultConfig, mergeConfig } from './config';
@@ -28,6 +28,16 @@ const EXPANDED_BORDER_WIDTH = 3;
 const DEFAULT_BORDER_WIDTH = 2;
 /** Ignore a repeated Ctrl+click describe of the same IRI within this window (the clicks of a double-click) */
 const DESCRIBE_DEDUPE_MS = 500;
+/** Node labels are drawn at least this large on screen (px) when zoomed out, up to 3x their size */
+const MIN_LABEL_SCREEN_PX = 10;
+/** Edges are drawn at least this wide on screen (px) when zoomed out, up to 4x their width */
+const MIN_EDGE_SCREEN_PX = 1.2;
+/** Edge width in graph units (networkConfig) */
+const EDGE_WIDTH = 1.5;
+/** Most resources whose labels are fetched after an expansion, in one request */
+const MAX_LABEL_LOOKUPS = 200;
+/** Physics iterations run, hidden, after an expansion so the new nodes settle at once */
+const EXPANSION_STABILIZE_ITERATIONS = 150;
 
 /** True when the click carried Ctrl (Windows/Linux) or Cmd (macOS) */
 function hasDescribeModifier(params: any): boolean {
@@ -76,6 +86,16 @@ class GraphPlugin {
   /** Key of the toolbar control to focus again after a settings redraw */
   private pendingFocus: string | null = null;
   private lastDescribe: { iri: string; at: number } | null = null;
+  /** Resources the user expanded with a DESCRIBE (marked with a ring); reset by every draw */
+  private expandedUris: Set<string> = new Set();
+  /** Node label font size currently set on the network (grows when zoomed out) */
+  private labelFontSize: number = NODE_LABEL_FONT_SIZE;
+  /** Edge width currently set on the network (grows when zoomed out) */
+  private edgeWidth: number = EDGE_WIDTH;
+  /** The first layout has been fitted into view; later stabilizations (expansions) keep the view */
+  private initialFitDone: boolean = false;
+  /** Screen reader announcements (role=status) */
+  private statusEl: HTMLElement | null = null;
 
   constructor(yasr: Yasr) {
     this.yasr = yasr;
@@ -141,8 +161,13 @@ class GraphPlugin {
    * Render the graph visualization
    */
   draw(): void {
-    // Save settings panel state
+    // Save settings panel state, and the panel control that has focus (restored after the redraw)
     const wasPanelOpen = this.settingsPanelOpen;
+    const active = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+    const panelFocus =
+      wasPanelOpen && active?.closest?.('.yasgui-graph-settings-panel')
+        ? active.dataset?.graphSetting ?? null
+        : undefined;
 
     // New results collapse expanded groups again; settings redraws keep them
     if (!this.keepViewState) this.expandedGroups = new Set();
@@ -157,6 +182,12 @@ class GraphPlugin {
     
     // Reset URI to node ID mapping on full redraw
     this.uriToNodeId = new Map();
+    // Expanded resources are not kept: draw() starts again from the results
+    this.expandedUris = new Set();
+    this.labelFontSize = NODE_LABEL_FONT_SIZE;
+    this.edgeWidth = EDGE_WIDTH;
+    this.initialFitDone = false;
+    this.statusEl = null;
     
     // Clear previous content
     this.yasr.resultsEl.innerHTML = '';
@@ -224,8 +255,10 @@ class GraphPlugin {
       if (this.settings.physicsEnabled) {
         // If physics is enabled, wait for stabilization before fitting
         this.network.on('stabilizationIterationsDone', () => {
+          // Fit the graph to view after the first layout; later stabilizations (expansions) keep the view
+          if (this.initialFitDone) return;
+          this.initialFitDone = true;
           this.network.setOptions({ physics: { enabled: true } });
-          // Fit the graph to view after layout is complete
           this.network.fit({ maxZoomLevel: 3.0 });
         });
       } else {
@@ -233,10 +266,14 @@ class GraphPlugin {
         // Use setTimeout to ensure the network is fully initialized
         setTimeout(() => {
           if (this.network) {
+            this.initialFitDone = true;
             this.network.fit({ maxZoomLevel: 3.0 });
           }
         }, 100);
       }
+
+      // Keep node labels readable and edges visible when zoomed out
+      this.network.on('afterDrawing', () => this.updateZoomStyles());
       
       // Fix nodes in place after the user manually drags them
       this.network.on('dragEnd', (params: { nodes: (string | number)[] }) => {
@@ -257,6 +294,9 @@ class GraphPlugin {
 
       // Setup Ctrl/Cmd+click to open the host describe panel (host API only)
       this.setupNodeDescribe();
+
+      // Keyboard and screen reader access to the canvas
+      this.setupAccessibility(container, nodes.length, edges.length);
       
       // Build URI→node-ID map for incremental expansion merges (URI nodes only)
       this.uriToNodeId = new Map();
@@ -278,7 +318,7 @@ class GraphPlugin {
 
       // Re-open settings panel if it was open before redraw
       if (wasPanelOpen) {
-        this.toggleSettingsPanel(container);
+        this.toggleSettingsPanel(container, panelFocus);
       }
 
     } catch (error) {
@@ -426,55 +466,79 @@ class GraphPlugin {
   }
 
   /**
-   * Apply theme to existing network
+   * Apply theme to existing network. Only the colours change: nodes are updated in place, so
+   * the layout, pinned (dragged) nodes, expanded groups and expanded resources stay as they are.
    * @param newTheme - 'light' or 'dark'
    */
   private applyTheme(newTheme: string): void {
     if (!this.network || !this.nodesDataSet || !this.triples || !this.prefixMap) {
       return;
     }
-    
+
     this.currentTheme = newTheme;
     const themeColors = getThemeNodeColors(newTheme);
-    
-    // Preserve fixed positions of manually dragged nodes before clearing
-    const fixedNodes: Record<string | number, { x: number; y: number }> = {};
-    this.nodesDataSet.get().forEach((node: { id: string | number; fixed?: boolean | { x?: boolean; y?: boolean }; x?: number; y?: number }) => {
-      const isFixed = node.fixed === true || (typeof node.fixed === 'object' && node.fixed?.x && node.fixed?.y);
-      if (isFixed && node.x !== undefined && node.y !== undefined) {
-        fixedNodes[node.id] = { x: node.x, y: node.y };
+
+    const { nodes } = this.buildGraph(themeColors);
+    const existing = new Set<NodeId>(this.nodesDataSet.getIds());
+    const updates = this.prepareNodes(
+      nodes.filter((n) => existing.has(n.id)),
+      themeColors
+    ).map((n) => {
+      const update: any = { id: n.id, color: n.color };
+      if (n.font) update.font = n.font;
+      if (n.borderWidth !== undefined) {
+        update.borderWidth = n.borderWidth;
+        update.borderWidthSelected = n.borderWidthSelected;
       }
+      return update;
+    });
+    if (updates.length > 0) this.nodesDataSet.update(updates);
+
+    // Colour options only: the full option set would also reset physics and the label size
+    this.network.setOptions({
+      nodes: { font: { color: themeColors.text } },
+      edges: {
+        font: { color: themeColors.edgeLabel, background: themeColors.edgeLabelBackground },
+        color: {
+          color: themeColors.edge,
+          ...(themeColors.highlight ? { highlight: themeColors.highlight } : {}),
+        },
+      },
     });
 
-    // Regenerate graph data with new theme colors
-    const { nodes, edges } = this.buildGraph(themeColors);
-    
-    // Update DataSets
-    this.nodesDataSet.clear();
-    this.nodesDataSet.add(this.prepareNodes(nodes, themeColors));
-    this.edgesDataSet.clear();
-    this.edgesDataSet.add(edges);
-
-    // Restore fixed positions for manually dragged nodes
-    const fixedIds = Object.keys(fixedNodes);
-    if (fixedIds.length > 0) {
-      const updates = fixedIds.map((id) => ({
-        id,
-        x: fixedNodes[id].x,
-        y: fixedNodes[id].y,
-        fixed: { x: true, y: true },
-      }));
-      this.nodesDataSet.update(updates);
-    }
-    
-    // Update network options
-    const options = getDefaultNetworkOptions(themeColors, this.settings);
-    this.network.setOptions(options);
-    
     // Update canvas background
     this.applyCanvasBackground(themeColors.background);
   }
-  
+
+  /**
+   * When zoomed out, grow the node label font so labels stay at least MIN_LABEL_SCREEN_PX on
+   * screen (up to three times their size), and the edge width so edges and arrowheads stay at
+   * least MIN_EDGE_SCREEN_PX wide (up to four times). Back to normal when zoomed in.
+   */
+  private updateZoomStyles(): void {
+    if (!this.network || typeof this.network.getScale !== 'function') return;
+    const scale = this.network.getScale();
+    if (!(scale > 0)) return;
+    const options: any = {};
+    if (this.settings.showNodeLabels) {
+      const size = Math.min(
+        NODE_LABEL_FONT_SIZE * 3,
+        Math.max(NODE_LABEL_FONT_SIZE, Math.ceil(MIN_LABEL_SCREEN_PX / scale))
+      );
+      if (size !== this.labelFontSize) {
+        this.labelFontSize = size;
+        options.nodes = { font: { size } };
+      }
+    }
+    // In steps of 0.5 so small zoom changes don't reset options
+    const width = Math.min(EDGE_WIDTH * 4, Math.max(EDGE_WIDTH, Math.ceil((MIN_EDGE_SCREEN_PX / scale) * 2) / 2));
+    if (width !== this.edgeWidth) {
+      this.edgeWidth = width;
+      options.edges = { width };
+    }
+    if (options.nodes || options.edges) this.network.setOptions(options);
+  }
+
   /**
    * Apply background color to vis-network canvas using CSS custom property
    * @param color - Background color
@@ -522,21 +586,39 @@ class GraphPlugin {
    * Toggle the settings panel open/closed
    * @param container - The graph container element
    */
-  private toggleSettingsPanel(container: HTMLElement): void {
+  private toggleSettingsPanel(container: HTMLElement, focusKey?: string | null): void {
     const existing = container.querySelector('.yasgui-graph-settings-panel');
     if (existing) {
+      const hadFocus = existing.contains(document.activeElement);
       existing.remove();
       this.settingsPanelOpen = false;
       this.removeClickOutsideHandler();
+      // Focus goes back to the button when it was in the panel
+      if (hadFocus) this.settingsButton?.focus();
     } else {
       const panel = this.createSettingsPanel(container);
       if (this.toolbarItems.length > 0) {
         // Docked under the host toolbar instead of under the floating buttons
         panel.classList.add('yasgui-graph-settings-panel--docked');
       }
+      panel.addEventListener('keydown', (event: KeyboardEvent) => {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          this.toggleSettingsPanel(container);
+        }
+      });
       container.appendChild(panel);
       this.settingsPanelOpen = true;
       this.setupClickOutsideHandler(container, panel);
+      // Focus moves into the panel: the control that had it before a redraw, or the first one.
+      // A redraw from a toolbar control (focusKey undefined) keeps focus in the toolbar.
+      if (focusKey !== undefined) {
+        const target =
+          (focusKey && panel.querySelector<HTMLElement>(`[data-graph-setting="${focusKey}"]`)) ||
+          panel.querySelector<HTMLElement>('select, input, button');
+        target?.focus();
+      }
     }
     this.syncSettingsButton();
   }
@@ -632,6 +714,7 @@ class GraphPlugin {
       const input = document.createElement('input');
       input.type = 'checkbox';
       input.checked = checked;
+      input.dataset.graphSetting = label;
       input.addEventListener('change', () => onChange(input.checked));
       const span = document.createElement('span');
       span.textContent = label;
@@ -647,12 +730,14 @@ class GraphPlugin {
       current: T,
       onChange: (v: T) => void
     ) => {
-      const row = document.createElement('div');
+      // A <label> around the text and the select gives the select its accessible name
+      const row = document.createElement('label');
       row.className = 'yasgui-graph-settings-row';
       const lbl = document.createElement('span');
       lbl.textContent = label;
       const sel = document.createElement('select');
       sel.className = 'yasgui-graph-settings-select';
+      sel.dataset.graphSetting = label;
       options.forEach((o) => {
         const opt = document.createElement('option');
         opt.value = o.value;
@@ -764,20 +849,147 @@ class GraphPlugin {
       // Without the host API, Ctrl/Cmd+double-click still expands as before.
       if (hasDescribeModifier(params) && getHostDescribe(this.yasr)) return;
 
-      const nodeId = params.nodes[0];
-      const node = this.nodesDataSet.get(nodeId);
+      this.expandNodeById(params.nodes[0]);
+    });
+  }
 
-      // A group node shows its members; no describe query
-      if (node && node.type === 'group' && node.groupKey) {
-        this.expandGroup(node.groupKey, nodeId);
-        return;
-      }
+  /**
+   * Expand a node: a group node shows its members, a resource node is described (DESCRIBE)
+   * and the result merged. Literals and blank nodes are left alone.
+   */
+  private expandNodeById(nodeId: NodeId): void {
+    const node = this.nodesDataSet?.get(nodeId);
+    if (!node) return;
 
-      // Only expand URI nodes (not literals or blank nodes)
-      if (node && node.uri && !node.uri.startsWith('_:')) {
-        this.expandNode(node.uri);
+    // A group node shows its members; no describe query
+    if (node.type === 'group' && node.groupKey) {
+      this.expandGroup(node.groupKey, nodeId);
+      this.announce(`Showing ${node.memberCount ?? ''} grouped objects`.replace('  ', ' '));
+      return;
+    }
+
+    // Only expand URI nodes (not literals or blank nodes)
+    if (node.uri && !node.uri.startsWith('_:')) {
+      this.expandNode(node.uri);
+    }
+  }
+
+  /** Open the host describe panel for a node (host API only) */
+  private describeNode(node: any): void {
+    const describe = getHostDescribe(this.yasr);
+    const iri = this.getResourceIri(node);
+    if (!describe || !iri) return;
+    try {
+      Promise.resolve(describe(iri, { source: DESCRIBE_SOURCE })).catch((error) => {
+        console.error('yasgui-graph-plugin: describe failed', iri, error);
+      });
+    } catch (error) {
+      console.error('yasgui-graph-plugin: describe failed', iri, error);
+    }
+  }
+
+  /**
+   * Keyboard and screen reader access: the canvas gets a role, a name and a description,
+   * N / Shift+N select the next / previous node, Enter expands it, Ctrl/Cmd+Enter describes it,
+   * Escape clears the selection. vis-network itself pans with the arrow keys and zooms with + and -.
+   */
+  private setupAccessibility(container: HTMLElement, nodeCount: number, edgeCount: number): void {
+    const frame = (container.querySelector('.vis-network') as HTMLElement | null) ?? container;
+    const helpId = `yasgui-graph-help-${Math.random().toString(36).slice(2, 10)}`;
+
+    const help = document.createElement('div');
+    help.id = helpId;
+    help.className = 'yasgui-graph-sr-only';
+    const canDescribe = !!getHostDescribe(this.yasr);
+    help.textContent =
+      'Arrow keys pan, plus and minus zoom. N and Shift+N select the next and previous node, ' +
+      'Enter expands the selected node' +
+      (canDescribe ? `, ${isMacPlatform() ? 'Cmd' : 'Ctrl'}+Enter describes it` : '') +
+      ', Escape clears the selection. The Table view lists the same triples as text.';
+    container.appendChild(help);
+
+    const status = document.createElement('div');
+    status.className = 'yasgui-graph-sr-only';
+    status.setAttribute('role', 'status');
+    status.setAttribute('aria-live', 'polite');
+    container.appendChild(status);
+    this.statusEl = status;
+
+    if (frame.tabIndex < 0) frame.tabIndex = 0;
+    frame.setAttribute('role', 'application');
+    frame.setAttribute('aria-roledescription', 'graph');
+    frame.setAttribute(
+      'aria-label',
+      `Graph of ${nodeCount} ${nodeCount === 1 ? 'node' : 'nodes'} and ${edgeCount} ${edgeCount === 1 ? 'edge' : 'edges'}`
+    );
+    frame.setAttribute('aria-describedby', helpId);
+
+    frame.addEventListener('keydown', (event: KeyboardEvent) => {
+      if (!this.network || !this.nodesDataSet) return;
+      const key = event.key;
+      if ((key === 'n' || key === 'N') && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        event.preventDefault();
+        this.selectNextNode(event.shiftKey ? -1 : 1);
+      } else if (key === 'Enter') {
+        const selected: NodeId[] =
+          typeof this.network.getSelectedNodes === 'function' ? this.network.getSelectedNodes() : [];
+        if (selected.length === 0) return;
+        event.preventDefault();
+        if (event.ctrlKey || event.metaKey) {
+          this.describeNode(this.nodesDataSet.get(selected[0]));
+        } else {
+          this.expandNodeById(selected[0]);
+        }
+      } else if (key === 'Escape') {
+        if (typeof this.network.unselectAll === 'function') this.network.unselectAll();
       }
     });
+  }
+
+  /** Select the next (+1) or previous (-1) node, bring it into view and announce it */
+  private selectNextNode(step: 1 | -1): void {
+    if (!this.network || !this.nodesDataSet) return;
+    const ids: NodeId[] = this.nodesDataSet.getIds();
+    if (ids.length === 0) return;
+    const selected: NodeId[] =
+      typeof this.network.getSelectedNodes === 'function' ? this.network.getSelectedNodes() : [];
+    const current = selected.length > 0 ? ids.indexOf(selected[0]) : -1;
+    const next = current < 0 ? (step > 0 ? 0 : ids.length - 1) : (current + step + ids.length) % ids.length;
+    const id = ids[next];
+    if (typeof this.network.selectNodes === 'function') this.network.selectNodes([id]);
+    if (typeof this.network.focus === 'function') {
+      const scale = typeof this.network.getScale === 'function' ? Math.max(this.network.getScale(), 1) : 1;
+      this.network.focus(id, { scale, animation: { duration: 200, easingFunction: 'easeInOutQuad' } });
+    }
+    this.announce(this.describeForScreenReader(id, next + 1, ids.length));
+  }
+
+  /** Text read for a node: label, kind, number of connections and position in the list */
+  private describeForScreenReader(id: NodeId, position: number, total: number): string {
+    const node = this.nodesDataSet.get(id);
+    if (!node) return '';
+    const label = String(node.label ?? node.fullValue ?? '').replace(/\s+/g, ' ').trim();
+    const kind =
+      node.type === 'group'
+        ? `group of ${node.memberCount} objects`
+        : node.type === 'literal'
+          ? 'literal'
+          : node.uri && String(node.uri).startsWith('_:')
+            ? 'blank node'
+            : node.uri && this.expandedUris.has(node.uri)
+              ? 'resource, expanded'
+              : 'resource';
+    const connections = this.edgesDataSet
+      ? this.edgesDataSet.get().filter((e: any) => e.from === id || e.to === id).length
+      : 0;
+    return `${label}, ${kind}, ${connections} ${connections === 1 ? 'connection' : 'connections'}, ${position} of ${total}`;
+  }
+
+  /** Say something to screen reader users through the status region */
+  private announce(text: string): void {
+    if (!this.statusEl) return;
+    this.statusEl.textContent = '';
+    this.statusEl.textContent = text;
   }
 
   /**
@@ -805,13 +1017,7 @@ class GraphPlugin {
       }
       this.lastDescribe = { iri, at: now };
 
-      try {
-        Promise.resolve(describe(iri, { source: DESCRIBE_SOURCE })).catch((error) => {
-          console.error('yasgui-graph-plugin: describe failed', iri, error);
-        });
-      } catch (error) {
-        console.error('yasgui-graph-plugin: describe failed', iri, error);
-      }
+      this.describeNode(node);
     });
   }
 
@@ -834,6 +1040,18 @@ class GraphPlugin {
     const hint = `<div class="yasgui-tooltip-hint">${isMacPlatform() ? 'Cmd' : 'Ctrl'}+click to describe</div>`;
     return nodes.map((node) => {
       const prepared: any = { ...node, color: withHighlightColor(node.color, themeColors.highlight) };
+      if (node.uri && this.expandedUris.has(node.uri)) {
+        // Expanded resources get a ring in the text colour
+        const base = typeof prepared.color === 'string' ? prepared.color : prepared.color.background;
+        prepared.borderWidth = EXPANDED_BORDER_WIDTH;
+        prepared.borderWidthSelected = EXPANDED_BORDER_WIDTH;
+        prepared.color = {
+          background: base,
+          border: themeColors.text,
+          highlight: { background: themeColors.highlight || base, border: themeColors.text },
+          hover: { background: base, border: themeColors.text },
+        };
+      }
       if (canDescribe && this.getResourceIri(node) && typeof node.title === 'string') {
         prepared.title = node.title.replace(/<\/div>\s*$/, `${hint}</div>`);
         if (prepared.title === node.title) prepared.title = node.title + hint;
@@ -879,7 +1097,7 @@ class GraphPlugin {
     settingsButton.setAttribute('aria-label', 'Graph settings');
     settingsButton.setAttribute('aria-haspopup', 'dialog');
     settingsButton.innerHTML = `${icon('slidersHorizontal', 14)}<span>Settings</span>`;
-    settingsButton.onclick = () => this.toggleSettingsPanel(container);
+    settingsButton.onclick = () => this.toggleSettingsPanel(container, null);
     controls.appendChild(settingsButton);
     this.settingsButton = settingsButton;
   }
@@ -967,7 +1185,7 @@ class GraphPlugin {
     const settingsButton = makeButton('viewSettings', 'View settings', 'slidersHorizontal');
     settingsButton.classList.add('yasgui-graph-settings-button');
     settingsButton.setAttribute('aria-haspopup', 'dialog');
-    settingsButton.addEventListener('click', () => this.toggleSettingsPanel(container));
+    settingsButton.addEventListener('click', () => this.toggleSettingsPanel(container, null));
     add(settingsButton);
     this.settingsButton = settingsButton;
 
@@ -992,13 +1210,104 @@ class GraphPlugin {
   }
 
   /**
+   * Endpoint of the current tab, for hosts without `yasr.executeQuery` (legacy yasgui):
+   * read from the tab's query link.
+   */
+  private getEndpoint(): string | undefined {
+    const getLink = this.yasr.config?.getPlainQueryLinkToEndpoint;
+    if (typeof getLink !== 'function') return undefined;
+    try {
+      const link = getLink();
+      if (!link) return undefined;
+      const queryIndex = link.indexOf('?');
+      return queryIndex < 0 ? link : link.slice(0, queryIndex);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** True when a node can be expanded with a DESCRIBE query */
+  private canRunQueries(): boolean {
+    return typeof this.yasr.executeQuery === 'function' || !!this.getEndpoint();
+  }
+
+  /**
+   * Run a CONSTRUCT or DESCRIBE query in the background and return its triples.
+   * Through the host (`yasr.executeQuery`, with the tab's authentication and settings) when it
+   * offers that; otherwise (legacy yasgui) as a plain POST to the tab's endpoint.
+   */
+  private async runGraphQuery(query: string, signal: AbortSignal): Promise<RDFTriple[]> {
+    const accept = 'text/turtle, application/n-triples;q=0.9';
+    if (typeof this.yasr.executeQuery === 'function') {
+      const response = await this.yasr.executeQuery(query, { acceptHeader: 'text/turtle', signal });
+      return parseBackgroundQueryResponse(response);
+    }
+    const endpoint = this.getEndpoint();
+    if (!endpoint) throw new Error('No endpoint to send the query to');
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: { Accept: accept, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ query }).toString(),
+      signal,
+      mode: 'cors',
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status} from ${endpoint}`);
+    return parseBackgroundQueryResponse(response);
+  }
+
+  /**
+   * Labels (and rdf:type) of resources that arrived without them, so expanded neighbours show a
+   * name and, in compact mode, their class icon. Only types of classes already in the graph are
+   * kept, so this adds no new class nodes.
+   */
+  private async fetchLabels(uris: string[], signal: AbortSignal): Promise<RDFTriple[]> {
+    if (uris.length === 0) return [];
+    const labelPredicates = this.settings.labelProperty
+      ? [this.settings.labelProperty]
+      : this.config.labelPredicates;
+    const predicates = [...labelPredicates, RDF_TYPE].map((p) => `<${p}>`).join(' ');
+    const subjects = uris.slice(0, MAX_LABEL_LOOKUPS).map((u) => `<${u}>`).join(' ');
+    const query = `CONSTRUCT { ?s ?p ?o } WHERE { VALUES ?s { ${subjects} } VALUES ?p { ${predicates} } ?s ?p ?o }`;
+    const triples = await this.runGraphQuery(query, signal);
+    const knownClasses = new Set(
+      (this.triples || []).filter((t) => t.predicate === RDF_TYPE).map((t) => t.object.value)
+    );
+    return triples.filter((t) =>
+      t.predicate === RDF_TYPE ? knownClasses.has(t.object.value) : t.object.type === 'literal'
+    );
+  }
+
+  /** Add triples that are not in the graph yet; returns how many were new */
+  private addTriples(triples: RDFTriple[]): number {
+    if (!this.triples) return 0;
+    const key = (t: RDFTriple) => `${t.subject}|${t.predicate}|${t.object.value}`;
+    const existingKeys = new Set(this.triples.map(key));
+    const uniqueNew = triples.filter((t) => {
+      const k = key(t);
+      if (existingKeys.has(k)) return false;
+      existingKeys.add(k);
+      return true;
+    });
+    if (uniqueNew.length > 0) this.triples = [...this.triples, ...uniqueNew];
+    return uniqueNew.length;
+  }
+
+  /** Label of a resource node for announcements */
+  private nodeLabel(uri: string): string {
+    const id = this.uriToNodeId.get(uri);
+    const node = id !== undefined ? this.nodesDataSet?.get(id) : undefined;
+    return String(node?.label ?? applyPrefix(uri, this.prefixMap || new Map())).replace(/\s+/g, ' ').trim();
+  }
+
+  /**
    * Expand a node by executing a DESCRIBE query for the given URI and
    * merging the returned triples into the existing graph.
    * @param uri - URI of the node to expand
    */
   private async expandNode(uri: string): Promise<void> {
-    if (!this.yasr.executeQuery) {
-      console.warn('yasgui-graph-plugin: background query execution not available (yasr.executeQuery is not configured)');
+    if (!this.canRunQueries()) {
+      console.warn('yasgui-graph-plugin: cannot expand nodes: no yasr.executeQuery and no endpoint');
+      this.announce('Expanding is not available here');
       return;
     }
     if (!this.triples || !this.prefixMap) return;
@@ -1012,6 +1321,7 @@ class GraphPlugin {
 
     // Capture original node appearance so we can restore it precisely
     const nodeId = this.uriToNodeId.get(uri);
+    const label = this.nodeLabel(uri);
     let originalColor: any = undefined;
     let originalBorderWidth: number | undefined = undefined;
     if (nodeId !== undefined) {
@@ -1035,46 +1345,77 @@ class GraphPlugin {
         },
       });
     }
+    this.showLoading(`Expanding ${label}…`);
 
     const restoreNode = (borderWidth: number) => {
-      if (nodeId !== undefined) {
+      if (nodeId !== undefined && this.nodesDataSet?.get(nodeId)) {
         this.nodesDataSet.update({ id: nodeId, borderWidth, borderWidthSelected: borderWidth, color: originalColor });
       }
     };
 
     try {
-      const response = await this.yasr.executeQuery(`DESCRIBE <${uri}>`, {
-        acceptHeader: 'text/turtle',
-        signal: controller.signal,
-      });
-
+      const newTriples = await this.runGraphQuery(`DESCRIBE <${uri}>`, controller.signal);
       if (controller.signal.aborted) {
         restoreNode(originalBorderWidth ?? DEFAULT_BORDER_WIDTH);
         return;
       }
 
-      const newTriples = await parseBackgroundQueryResponse(response);
+      const before = new Set<string>(this.uriToNodeId.keys());
+      let added = this.addTriples(newTriples);
 
-      if (controller.signal.aborted) {
-        restoreNode(originalBorderWidth ?? DEFAULT_BORDER_WIDTH);
-        return;
+      // Fetch the names of resources that came in without one
+      if (added > 0) {
+        const labelPredicates = new Set([
+          ...(this.settings.labelProperty ? [this.settings.labelProperty] : this.config.labelPredicates),
+        ]);
+        const labelled = new Set(
+          this.triples.filter((t) => labelPredicates.has(t.predicate) && t.object.type === 'literal').map((t) => t.subject)
+        );
+        const resources = new Set<string>();
+        for (const t of newTriples) {
+          for (const value of [t.subject, t.object.type === 'uri' ? t.object.value : '']) {
+            if (value && !value.startsWith('_:') && !before.has(value) && !labelled.has(value)) resources.add(value);
+          }
+        }
+        try {
+          added += this.addTriples(await this.fetchLabels(Array.from(resources), controller.signal));
+        } catch (error: any) {
+          if (error?.name === 'AbortError') throw error;
+          console.warn('yasgui-graph-plugin: could not fetch labels of expanded nodes', error);
+        }
+        if (controller.signal.aborted) {
+          restoreNode(originalBorderWidth ?? DEFAULT_BORDER_WIDTH);
+          return;
+        }
       }
 
-      // Deduplicate against existing triples
-      const existingKeys = new Set(
-        this.triples.map((t) => `${t.subject}|${t.predicate}|${t.object.value}`)
-      );
-      const uniqueNew = newTriples.filter(
-        (t) => !existingKeys.has(`${t.subject}|${t.predicate}|${t.object.value}`)
-      );
-
-      if (uniqueNew.length > 0) {
-        this.triples = [...this.triples, ...uniqueNew];
-        this.mergeNewTriples();
+      // Mark as expanded (a ring in the text colour), also after later redraws of the nodes
+      this.expandedUris.add(uri);
+      const nodesBefore = this.nodesDataSet.getIds().length;
+      if (added > 0) {
+        // New nodes start on a ring around the expanded node, then the layout settles out of sight
+        this.mergeNewTriples(nodeId);
+        if (this.settings.physicsEnabled && typeof this.network?.stabilize === 'function') {
+          this.network.stabilize(EXPANSION_STABILIZE_ITERATIONS);
+        }
       }
-
-      // Mark as expanded: restore border with a thicker width to signal expansion
-      restoreNode(EXPANDED_BORDER_WIDTH);
+      if (nodeId !== undefined && this.nodesDataSet.get(nodeId)) {
+        const themeColors = getThemeNodeColors(this.currentTheme);
+        const [prepared] = this.prepareNodes([this.nodesDataSet.get(nodeId)], themeColors);
+        this.nodesDataSet.update({
+          id: nodeId,
+          borderWidth: prepared.borderWidth,
+          borderWidthSelected: prepared.borderWidthSelected,
+          color: prepared.color,
+        });
+      }
+      const newNodes = this.nodesDataSet.getIds().length - nodesBefore;
+      this.hideLoading();
+      this.announce(
+        newNodes > 0
+          ? `Expanded ${label}: ${newNodes} new ${newNodes === 1 ? 'node' : 'nodes'}`
+          : `Expanded ${label}: nothing new`
+      );
     } catch (error: any) {
       if (error?.name === 'AbortError') {
         restoreNode(originalBorderWidth ?? DEFAULT_BORDER_WIDTH);
@@ -1083,7 +1424,33 @@ class GraphPlugin {
       console.error('yasgui-graph-plugin: error expanding node', uri, error);
       // Restore original node appearance on error
       restoreNode(originalBorderWidth ?? DEFAULT_BORDER_WIDTH);
+      this.hideLoading();
+      this.announce(`Could not expand ${label}`);
+    } finally {
+      if (this.expansionAbortController === controller) {
+        this.expansionAbortController = null;
+        if (controller.signal.aborted) this.hideLoading();
+      }
     }
+  }
+
+  /** Small "Expanding …" badge over the graph while an expansion runs */
+  private showLoading(text: string): void {
+    const container = this.yasr.resultsEl.querySelector('.yasgui-graph-plugin-container');
+    if (!container) return;
+    let badge = container.querySelector<HTMLElement>('.yasgui-graph-loading');
+    if (!badge) {
+      badge = document.createElement('div');
+      badge.className = 'yasgui-graph-loading';
+      badge.setAttribute('aria-hidden', 'true');
+      container.appendChild(badge);
+    }
+    badge.textContent = text;
+    this.announce(text);
+  }
+
+  private hideLoading(): void {
+    this.yasr.resultsEl.querySelector('.yasgui-graph-loading')?.remove();
   }
 
   /**

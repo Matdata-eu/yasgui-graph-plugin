@@ -1,6 +1,11 @@
 import type { NetworkOptions, ThemeColors } from './types';
 import type { GraphPluginSettings } from './settings';
 
+/** Font size of node labels, in graph units */
+export const NODE_LABEL_FONT_SIZE = 14;
+/** Labels smaller than this on screen (px) are not drawn by vis-network */
+const LABEL_DRAW_THRESHOLD = 3;
+
 /**
  * Get default vis-network configuration options
  * @param themeColors - Theme-specific colors for nodes, edges, and text
@@ -18,6 +23,9 @@ export function getDefaultNetworkOptions(themeColors: ThemeColors, settings?: Pa
     configure: {
       enabled: false
     },
+
+    // Explicitly off: vis-network only activates its keyboard bindings when this option is given
+    clickToUse: false,
     
     physics: {
       enabled: settings?.physicsEnabled !== false,
@@ -43,14 +51,25 @@ export function getDefaultNetworkOptions(themeColors: ThemeColors, settings?: Pa
       tooltipDelay: 300, // 300ms hover delay per spec
       hideEdgesOnDrag: false,
       hideEdgesOnZoom: false,
+      // Arrow keys pan, +/- zoom while the graph has focus (bound to the graph, not the window)
+      keyboard: {
+        enabled: true,
+        bindToWindow: false,
+        autoFocus: false,
+      },
     },
     
     nodes: {
       shape: 'dot',
       size: nodeSize,
       font: {
-        size: showNodeLabels ? 12 : 0,
+        size: showNodeLabels ? NODE_LABEL_FONT_SIZE : 0,
         color: themeColors.text,
+      },
+      scaling: {
+        label: {
+          drawThreshold: LABEL_DRAW_THRESHOLD,
+        },
       },
       borderWidth: 1,
       borderWidthSelected: 2,
@@ -61,7 +80,7 @@ export function getDefaultNetworkOptions(themeColors: ThemeColors, settings?: Pa
       arrows: {
         to: {
           enabled: true,
-          scaleFactor: 0.6,
+          scaleFactor: 0.8,
         },
       },
       smooth: {
@@ -76,6 +95,7 @@ export function getDefaultNetworkOptions(themeColors: ThemeColors, settings?: Pa
         background: themeColors.edgeLabelBackground,
         strokeWidth: 0,  // Remove white outline/halo
       },
+      width: 1.5,
       color: {
         color: themeColors.edge,
         ...(themeColors.highlight ? { highlight: themeColors.highlight } : {}),

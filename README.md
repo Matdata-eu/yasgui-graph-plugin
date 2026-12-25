@@ -23,7 +23,7 @@ A YASGUI plugin for visualizing SPARQL CONSTRUCT and DESCRIBE query results as i
 - **�💬 Rich Tooltips**: Modern HTML tooltips with node type, value, namespace, and datatype information
 - **🌓 Theme Support**: Automatic light/dark mode detection and dynamic color switching
 - **⚡ Performance**: Handles up to 1,000 nodes with <2s render time
-- **♿ Accessible**: WCAG AA color contrast, keyboard navigation support
+- **♿ Accessible**: WCAG AA color contrast; keyboard access to the graph (arrow keys pan, + and - zoom, N / Shift+N select nodes, Enter expands); screen reader announcements (see [Keyboard and screen readers](#keyboard-and-screen-readers))
 
 ## 📦 Installation
 
@@ -49,13 +49,38 @@ const yasgui = new Yasgui(document.getElementById('yasgui'));
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@matdata/yasgui/build/yasgui.min.css">
 <script src="https://cdn.jsdelivr.net/npm/@matdata/yasgui/build/yasgui.min.js"></script>
 
-<!-- Graph Plugin -->
+<!-- Graph Plugin: script and stylesheet -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@matdata/yasgui-graph-plugin/dist/yasgui-graph-plugin.min.css">
 <script src="https://cdn.jsdelivr.net/npm/@matdata/yasgui-graph-plugin/dist/yasgui-graph-plugin.min.js"></script>
 
 <script>
-  // Plugin auto-registers as 'graph'
+  // Plugin auto-registers as 'Graph'
   const yasgui = new Yasgui(document.getElementById('yasgui'));
 </script>
+```
+
+The stylesheet is required: without it the graph is only about 150px high and its buttons are unstyled. The script also exposes the plugin as the global `GraphPlugin` (`GraphPlugin.default` is the class).
+
+### Legacy yasgui (@zazuko/yasgui)
+
+The plugin also works in the original yasgui. Load the same two plugin files after yasgui:
+
+```html
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@zazuko/yasgui/build/yasgui.min.css">
+<script src="https://cdn.jsdelivr.net/npm/@zazuko/yasgui/build/yasgui.min.js"></script>
+
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@matdata/yasgui-graph-plugin/dist/yasgui-graph-plugin.min.css">
+<script src="https://cdn.jsdelivr.net/npm/@matdata/yasgui-graph-plugin/dist/yasgui-graph-plugin.min.js"></script>
+```
+
+Legacy yasgui has no `yasr.executeQuery`, so node expansion sends its DESCRIBE query straight to the tab's endpoint (a plain POST, without the tab's custom headers or authentication). Ctrl+click describe needs the MatGUI host API and does nothing there.
+
+### TypeScript
+
+The package ships type declarations: the plugin class, `GraphPluginConfig`, `GraphPluginSettings` and the RDF types.
+
+```ts
+import GraphPlugin, { type GraphPluginConfig } from '@matdata/yasgui-graph-plugin';
 ```
 
 ## 🚀 Quick Start
@@ -342,18 +367,34 @@ Each capability is detected on its own: a yasr that advertises only `toolbar` ge
 and no Ctrl+click describe, and the other way round. The floating buttons are deprecated and will
 be removed in the next major version; until then nothing changes for hosts without the API.
 
+## Keyboard and screen readers
+
+Tab to the graph, then:
+
+| Key | Action |
+|-----|--------|
+| Arrow keys | Pan |
+| + / - | Zoom in / out |
+| N / Shift+N | Select the next / previous node and bring it into view; its label, kind and number of connections are announced |
+| Enter | Expand the selected node (as double-click) |
+| Ctrl+Enter (Cmd+Enter on macOS) | Open the selected node in the describe panel (host API only) |
+| Escape | Clear the selection |
+
+The graph is announced as "Graph of N nodes and M edges". The Table view lists the same triples as text, which is the better view for screen reader users. In the settings panel focus moves to the first control, and Escape closes it and returns focus to the button.
+
 ## � Expand Nodes with Double Click
 
 The graph plugin supports **interactive node expansion** via double-clicking. This allows you to progressively explore RDF graphs by fetching additional triples for any URI node without redrawing the entire graph.
 
 ### How It Works
 
-1. **Double-click a blue URI node** in the graph
-2. The node's border turns **orange and thickens** (loading state)
+1. **Double-click a blue URI node** in the graph (or select it with N and press Enter)
+2. The node's border turns **orange and thickens** and an "Expanding …" badge shows (loading state)
 3. A `DESCRIBE <uri>` query is sent to the SPARQL endpoint
-4. **New triples are merged** into the existing graph
-5. Node's border returns to normal width with **thicker border (3px) to indicate expansion**
-6. Graph layout and zoom level are **preserved**
+4. Labels (and `rdf:type` of classes already in the graph) of new resources are fetched in one more query, so new nodes show a name and, in compact mode, their class icon
+5. **New triples are merged** into the existing graph; new nodes start on a ring around the expanded node and the layout settles out of sight
+6. The expanded node gets a **ring in the text colour**
+7. Graph zoom level is **preserved**
 
 ### Visual Feedback
 
@@ -361,7 +402,7 @@ The graph plugin supports **interactive node expansion** via double-clicking. Th
 |-------|--------|---------|
 | **Default** | 2px | Node has not been expanded |
 | **Loading** | 4px, orange | DESCRIBE query in progress |
-| **Expanded** | 3px, normal color | Successfully expanded |
+| **Expanded** | 3px, text colour | Successfully expanded |
 
 ### Supported Node Types
 
@@ -404,7 +445,7 @@ WHERE {}
 The node expansion feature requires:
 
 1. **SPARQL 1.1 DESCRIBE support**: Your endpoint must support DESCRIBE queries
-2. **Query execution callback**: YASR must provide `yasr.executeQuery()` for background queries
+2. **Query execution**: through `yasr.executeQuery()` when YASR provides it (MatGUI, with the tab's settings); otherwise straight to the tab's endpoint (legacy yasgui)
 3. **RDF response format**: Endpoint must return results in RDF (JSON-LD, Turtle, N-Triples, etc.)
 
 ### Limitations & Behavior
@@ -418,7 +459,7 @@ The node expansion feature requires:
 
 **"Nothing happens when I double-click"**
 - Ensure the node is blue (URI node, not literal or blank node)
-- Check browser console for warnings about `yasr.executeQuery`
+- Check the browser console: in legacy yasgui the endpoint must allow cross-origin (CORS) requests
 - Verify your SPARQL endpoint supports DESCRIBE queries
 
 **"Graph becomes slow after many expansions"**

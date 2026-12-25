@@ -74,6 +74,7 @@ export interface NetworkOptions {
   configure: {
     enabled: boolean;
   };
+  clickToUse?: boolean;
   physics: {
     enabled: boolean;
     stabilization: {
@@ -97,6 +98,11 @@ export interface NetworkOptions {
     tooltipDelay: number;
     hideEdgesOnDrag?: boolean;
     hideEdgesOnZoom?: boolean;
+    keyboard?: {
+      enabled: boolean;
+      bindToWindow: boolean;
+      autoFocus: boolean;
+    };
   };
   nodes: {
     shape: string;
@@ -104,6 +110,11 @@ export interface NetworkOptions {
     font: {
       size: number;
       color: string;
+    };
+    scaling?: {
+      label: {
+        drawThreshold: number;
+      };
     };
     borderWidth: number;
     borderWidthSelected: number;
@@ -116,6 +127,7 @@ export interface NetworkOptions {
         scaleFactor: number;
       };
     };
+    width?: number;
     smooth: {
       enabled: boolean;
       type: string;
@@ -173,7 +185,11 @@ export interface Yasr {
   /** Plugin instances by registered name */
   plugins?: Record<string, unknown>;
   /** yasr configuration; per-plugin configuration lives under plugins[<registered name>] */
-  config?: { plugins?: Record<string, { staticConfig?: unknown; dynamicConfig?: unknown } | undefined> };
+  config?: {
+    plugins?: Record<string, { staticConfig?: unknown; dynamicConfig?: unknown } | undefined>;
+    /** Set by yasgui (also legacy yasgui): the query link `<endpoint>?query=...` of the tab */
+    getPlainQueryLinkToEndpoint?: () => string | undefined;
+  };
   getPrefixes?(): Record<string, string>;
   executeQuery?(query: string, options?: PluginQueryOptions): Promise<any>;
   /** Present on yasr builds with the host API; absent on older ones. Feature-detect, never version-check. */
